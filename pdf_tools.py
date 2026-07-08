@@ -4,22 +4,55 @@ import PyPDF2
 import os
 from pathlib import Path
 from PIL import Image, ImageTk
-import pdf2image
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import io
+import sv_ttk
+
+__version__ = "1.1"
+
+# Patch to hide console window on Windows when running subprocesses
+if os.name == 'nt':
+    import subprocess
+    
+    # Store the original Popen
+    _original_popen = subprocess.Popen
+
+    # Define a new Popen
+    def _new_popen(*args, **kwargs):
+        # Add creationflags to hide the console window
+        if 'creationflags' not in kwargs:
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        return _original_popen(*args, **kwargs)
+
+    # Overwrite Popen with the new one
+    subprocess.Popen = _new_popen
+    
+import pdf2image
 
 class PDFManager:
     def __init__(self, root):
         self.root = root
-        self.root.title("PDF 문서 관리자")
+        self.root.title(f"PDF_Tools v{__version__}")
         self.root.geometry("1200x700")
         self.root.configure(bg='#f0f0f0')
         
         # 파일 리스트 저장
         self.pdf_files = []
+        self.image_files_for_pdf = []
         self.current_preview_file = None
         self.current_page = 0
         self.total_pages = 0
-        self.preview_images = []
+        self.preview_images = []  # 사용하지 않지만 호환 유지
+        # 미리보기 렌더 캐시 및 실행기
+        self.preview_cache = {}            # page_index -> PIL.Image (렌더 결과 폭 기준)
+        self.preview_cache_width = {}      # page_index -> int(rendered_width)
+        self.max_cache_pages = 5           # 현재 캐시 크기는 5페이지. 필요시ㅣ 증감
+        self.render_futures = {}           # (page,width) -> Future
+        self.render_token = 0              # 렌더 세대 토큰 (파일 교체 시 증가)
+        self.executor = ThreadPoolExecutor(max_workers=2)
+        self._lock = threading.Lock()
+        # (삭제됨) 드래그 앤 드롭 상태 변수 사용 안 함
         
         self.setup_ui()
         
@@ -61,6 +94,11 @@ class PDFManager:
         rotate_frame = ttk.Frame(notebook, padding="10")
         notebook.add(rotate_frame, text="PDF 회전")
         self.setup_rotate_tab(rotate_frame)
+
+        # 변환 탭
+        conversion_frame = ttk.Frame(notebook, padding="10")
+        notebook.add(conversion_frame, text="PDF 변환")
+        self.setup_conversion_tab(conversion_frame)
         
         # 좌측 패널 너비 고정
         parent.configure(width=500)
@@ -78,6 +116,10 @@ class PDFManager:
         self.preview_file_label = ttk.Label(control_frame, text="파일이 선택되지 않았습니다.")
         self.preview_file_label.pack(side=tk.LEFT, padx=(0, 10))
         
+        # 저해상도 우선 옵션
+        self.lowres_first = tk.BooleanVar(value=True)
+        ttk.Checkbutton(control_frame, text="저해상도 우선", variable=self.lowres_first, command=self.update_page_display).pack(side=tk.RIGHT, padx=(10,0))
+
         # 미리보기 설정 도움말 버튼 추가
         ttk.Button(control_frame, text="미리보기 설정 도움말", 
                   command=self.show_preview_setup_help).pack(side=tk.RIGHT)
@@ -134,7 +176,7 @@ class PDFManager:
         listbox_frame = ttk.Frame(file_frame)
         listbox_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
         
-        self.merge_listbox = tk.Listbox(listbox_frame, height=8, selectmode=tk.EXTENDED)
+        self.merge_listbox = tk.Listbox(listbox_frame, height=8, selectmode=tk.SINGLE)
         self.merge_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.merge_listbox.bind('<<ListboxSelect>>', self.on_merge_file_select)
         
@@ -224,6 +266,54 @@ class PDFManager:
         
         # 회전 실행
         ttk.Button(rotate_options_frame, text="PDF 회전하기", command=self.rotate_pdf).pack()
+
+    def setup_conversion_tab(self, parent):
+        # PDF -> 이미지 변환 프레임
+        pdf_to_img_frame = ttk.LabelFrame(parent, text="PDF를 이미지로 변환", padding="10")
+        pdf_to_img_frame.pack(fill=tk.X, pady=(0, 10))
+
+        # PDF 파일 선택
+        self.p2i_file_var = tk.StringVar()
+        p2i_file_frame = ttk.Frame(pdf_to_img_frame)
+        p2i_file_frame.pack(fill=tk.X, pady=(0, 5))
+        ttk.Entry(p2i_file_frame, textvariable=self.p2i_file_var, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        ttk.Button(p2i_file_frame, text="PDF 파일 선택", command=self.select_p2i_file).pack(side=tk.RIGHT)
+
+        # 저장 폴더 선택
+        self.p2i_folder_var = tk.StringVar()
+        p2i_folder_frame = ttk.Frame(pdf_to_img_frame)
+        p2i_folder_frame.pack(fill=tk.X, pady=(0, 10))
+        ttk.Entry(p2i_folder_frame, textvariable=self.p2i_folder_var, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        ttk.Button(p2i_folder_frame, text="저장 폴더 선택", command=self.select_p2i_folder).pack(side=tk.RIGHT)
+        
+        # 변환 실행
+        ttk.Button(pdf_to_img_frame, text="PDF를 이미지로 변환 실행", command=self.convert_pdf_to_images).pack(pady=(5,0))
+
+        # 이미지 -> PDF 변환 프레임
+        img_to_pdf_frame = ttk.LabelFrame(parent, text="이미지를 PDF로 변환", padding="10")
+        img_to_pdf_frame.pack(fill=tk.BOTH, expand=True)
+
+        # 이미지 파일 리스트
+        i2p_list_frame = ttk.Frame(img_to_pdf_frame)
+        i2p_list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        self.i2p_listbox = tk.Listbox(i2p_list_frame, height=6, selectmode=tk.SINGLE)
+        self.i2p_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        i2p_scrollbar = ttk.Scrollbar(i2p_list_frame, orient="vertical", command=self.i2p_listbox.yview)
+        i2p_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.i2p_listbox.configure(yscrollcommand=i2p_scrollbar.set)
+
+        # 드래그 앤 드롭 사용 안 함 (위/아래 버튼으로 순서 변경)
+
+        # 버튼 프레임
+        i2p_btn_frame = ttk.Frame(img_to_pdf_frame)
+        i2p_btn_frame.pack(fill=tk.X, pady=(0, 10))
+        ttk.Button(i2p_btn_frame, text="이미지 추가", command=self.add_images_to_convert).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(i2p_btn_frame, text="이미지 제거", command=self.remove_images_from_convert).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(i2p_btn_frame, text="위로", command=self.move_images_up).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(i2p_btn_frame, text="아래로", command=self.move_images_down).pack(side=tk.LEFT, padx=(0, 5))
+
+        # 변환 실행
+        ttk.Button(img_to_pdf_frame, text="이미지를 PDF로 변환 실행", command=self.convert_images_to_pdf).pack()
         
     def select_preview_file(self):
         file = filedialog.askopenfilename(
@@ -238,40 +328,29 @@ class PDFManager:
             self.preview_file_label.config(text="로딩 중...")
             self.root.update()
 
+            # 페이지 수만 빠르게 계산
             try:
-                import pdf2image
-            except ImportError:
-                raise Exception("pdf2image 라이브러리가 설치되지 않았습니다.\n'pip install pdf2image' 명령으로 설치해주세요.")
+                with open(file_path, 'rb') as f:
+                    reader = PyPDF2.PdfReader(f)
+                    self.total_pages = len(reader.pages)
+            except Exception:
+                self.total_pages = 0
 
-            poppler_dir = Path(__file__).parent / "poppler" / "Library" / "bin"
-            poppler_path = str(poppler_dir) if poppler_dir.exists() else None
-
-            try:
-                if poppler_path:
-                    pages = pdf2image.convert_from_path(file_path, dpi=150, poppler_path=poppler_path)
-                else:
-                    pages = pdf2image.convert_from_path(file_path, dpi=150)
-            except Exception as pdf_error:
-                if "poppler" in str(pdf_error).lower():
-                    raise Exception(
-                        "Poppler가 설치되지 않았습니다.\n\nWindows 사용자:\n"
-                        "1. 'conda install -c conda-forge poppler'\n"
-                        "2. https://github.com/oschwartz10612/poppler-windows 에서 다운로드 후 "
-                        "'./poppler/Library/bin' 경로에 위치시키세요.\n"
-                        "3. 또는 시스템 PATH에 poppler의 bin 경로를 추가하세요."
-                    )
-                else:
-                    raise pdf_error
-
-            self.preview_images = [page for page in pages]
+            # 상태 초기화
+            self.preview_images = []
             self.current_preview_file = file_path
-            self.total_pages = len(self.preview_images)
             self.current_page = 0
+            self.preview_cache.clear()
+            self.preview_cache_width.clear()
+            with self._lock:
+                self.render_token += 1
+                self.render_futures.clear()
 
-            # 🔽 줌을 100%로 맞춰 캔버스 폭 기준 자동 확대되게 함
+            # 줌 초기화 및 라벨 업데이트
             self.zoom_var.set("100")
-
             self.preview_file_label.config(text=f"파일: {os.path.basename(file_path)}")
+            
+            # 첫 페이지 렌더 요청
             self.update_page_display()
 
         except Exception as e:
@@ -284,43 +363,50 @@ class PDFManager:
 
                 
     def update_page_display(self):
-        if not self.preview_images or self.current_page >= len(self.preview_images):
+        if not self.current_preview_file or self.total_pages == 0:
             return
 
         try:
-            # 현재 페이지의 PIL 이미지
-            pil_image = self.preview_images[self.current_page]
-
-            # 현재 캔버스 너비 측정 (기본값은 800)
-            self.preview_canvas.update_idletasks()  # 실제 크기 반영
+            # 현재 캔버스 폭과 줌 기반 목표 폭 계산
+            self.preview_canvas.update_idletasks()
             canvas_width = self.preview_canvas.winfo_width()
             if canvas_width <= 1:
-                canvas_width = 800  # fallback 기본값
-
-            # 줌 비율 처리
+                canvas_width = 800
             zoom_str = self.zoom_var.get()
-            if zoom_str == "100":
-                # 캔버스 폭 기준으로 비율 자동 조절
-                scale_ratio = canvas_width / pil_image.width
-            else:
-                # 사용자가 선택한 줌 비율 적용
-                scale_ratio = int(zoom_str) / 100.0
+            zoom_ratio = 1.0 if zoom_str == "100" else int(zoom_str) / 100.0
+            target_width = max(200, int(canvas_width * zoom_ratio))
 
-            # 크기 계산 및 이미지 리사이징
-            new_width = int(pil_image.width * scale_ratio)
-            new_height = int(pil_image.height * scale_ratio)
-            resized_image = pil_image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            # 캐시 조회
+            cached = self.preview_cache.get(self.current_page)
+            cached_w = self.preview_cache_width.get(self.current_page, 0)
+            token = self.render_token
 
-            # tkinter 이미지 객체 생성 및 표시
-            self.current_photo = ImageTk.PhotoImage(resized_image)
-            self.preview_canvas.delete("all")
-            self.preview_canvas.create_image(0, 0, anchor=tk.NW, image=self.current_photo)
+            # 캐시가 있으면 우선 표시 (필요 시 리사이즈)
+            if cached is not None:
+                display_img = cached if abs(cached_w - target_width) < 30 else cached.resize(
+                    (int(target_width), int(cached.height * (target_width / cached.width))),
+                    Image.Resampling.LANCZOS,
+                )
+                self._draw_image(display_img)
 
-            # 스크롤 범위 설정
-            self.preview_canvas.configure(scrollregion=self.preview_canvas.bbox("all"))
+            # 렌더 요청 (저해상도 우선 옵션 적용)
+            need_render = (cached is None) or (abs(cached_w - target_width) >= 30)
+            if need_render:
+                if self.lowres_first.get() and cached is None:
+                    low_w = max(300, target_width // 2)
+                    self._submit_render(self.current_page, low_w, token)
+                self._submit_render(self.current_page, target_width, token)
 
             # 페이지 라벨 업데이트
             self.page_label.config(text=f"페이지: {self.current_page + 1} / {self.total_pages}")
+
+            # 인접 페이지 프리페치
+            next_idx = self.current_page + 1
+            prev_idx = self.current_page - 1
+            if next_idx < self.total_pages:
+                self._submit_render(next_idx, target_width, token, prefetch=True)
+            if prev_idx >= 0:
+                self._submit_render(prev_idx, target_width, token, prefetch=True)
 
         except Exception as e:
             messagebox.showerror("오류", f"페이지 표시 중 오류가 발생했습니다:\n{str(e)}")
@@ -341,7 +427,93 @@ class PDFManager:
         
     def refresh_preview(self):
         if self.current_preview_file:
-            self.load_preview(self.current_preview_file)
+            # 캐시만 비우고 현재 페이지 재렌더
+            self.preview_cache.clear()
+            self.preview_cache_width.clear()
+            with self._lock:
+                self.render_token += 1
+                self.render_futures.clear()
+            self.update_page_display()
+    
+    # 내부 도우미: Poppler 경로
+    def _get_poppler_path(self):
+        poppler_dir = Path(__file__).parent / "poppler" / "Library" / "bin"
+        return str(poppler_dir) if poppler_dir.exists() else None
+
+    # 내부 도우미: 페이지 렌더링 (동기)
+    def _render_page_sync(self, page_index, width):
+        poppler_path = self._get_poppler_path()
+        kwargs = {
+            'first_page': page_index + 1,
+            'last_page': page_index + 1,
+            'size': width,
+            'fmt': 'jpeg',
+        }
+        if poppler_path:
+            kwargs['poppler_path'] = poppler_path
+        pages = pdf2image.convert_from_path(self.current_preview_file, **kwargs)
+        img = pages[0]
+        if img.mode == 'RGBA':
+            img = img.convert('RGB')
+        return img
+
+    # 내부 도우미: 이미지 그리기
+    def _draw_image(self, pil_image):
+        self.current_photo = ImageTk.PhotoImage(pil_image)
+        self.preview_canvas.delete("all")
+        self.preview_canvas.create_image(0, 0, anchor=tk.NW, image=self.current_photo)
+        self.preview_canvas.configure(scrollregion=self.preview_canvas.bbox("all"))
+
+    # 내부 도우미: 캐시에 저장 (LRU 관리)
+    def _cache_put(self, page_index, img):
+        # 기존 이미지 폐기
+        if page_index in self.preview_cache:
+            try:
+                old = self.preview_cache[page_index]
+                if hasattr(old, 'close'):
+                    old.close()
+            except Exception:
+                pass
+        self.preview_cache[page_index] = img
+        self.preview_cache_width[page_index] = img.width
+        # LRU: 페이지 수 초과 시 가장 오래된 항목 제거
+        while len(self.preview_cache) > self.max_cache_pages:
+            # 단순히 가장 작은 인덱스 제거 (충분)
+            remove_key = next(iter(self.preview_cache))
+            try:
+                old = self.preview_cache.pop(remove_key)
+                self.preview_cache_width.pop(remove_key, None)
+                if hasattr(old, 'close'):
+                    old.close()
+            except Exception:
+                break
+
+    # 렌더 작업 제출
+    def _submit_render(self, page_index, width, token, prefetch=False):
+        key = (page_index, width, token)
+        if key in self.render_futures:
+            return
+        def task():
+            try:
+                return self._render_page_sync(page_index, width), page_index, width, token
+            except Exception as e:
+                return e, page_index, width, token
+        future = self.executor.submit(task)
+        self.render_futures[key] = future
+        def on_done(f):
+            result, pidx, w, t = f.result()
+            if isinstance(result, Exception):
+                return
+            def apply():
+                # 토큰이 최신인지 확인
+                if t != self.render_token:
+                    return
+                self._cache_put(pidx, result)
+                # 현재 보여주는 페이지면 새로 그리기
+                if pidx == self.current_page and not prefetch:
+                    self.update_page_display()
+            self.root.after(0, apply)
+        future.add_done_callback(on_done)
             
     def on_mousewheel(self, event):
         self.preview_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
@@ -426,19 +598,7 @@ class PDFManager:
                 print(f"미리보기 로드 실패: {e}")
                 
     def show_preview_setup_help(self):
-        help_msg = """PDF 미리보기 기능을 사용하려면 추가 설정이 필요합니다.
-
-필요한 라이브러리:
- 1. pdf 파일의 처리를 위해 Poppler 가 필요하며, 내장되어 있습니다.
- 2. 해당파일이 누락되면 미리보기가 되지 않습니다. 
- 
-(누락시)Windows 사용자 - Poppler 설치:
-방법 1: conda install -c conda-forge poppler
-방법 2: https://github.com/oschwartz10612/poppler-windows
-        에서 다운로드 후 PATH에 추가
-
-미리보기 없이도 PDF 병합/분리/회전 기능은 정상 작동합니다.
-2025.6.20,  Make by. Chris"""
+        help_msg = """PDF 미리보기 기능을 사용하려면 추가 설정이 필요합니다.\n\n필요한 라이브러리:\n 1. pdf 파일의 처리를 위해 Poppler 가 필요하며, 내장되어 있습니다.\n 2. 해당파일이 누락되면 미리보기가 되지 않습니다. \n \n(누락시)Windows 사용자 - Poppler 설치:\n방법 1: conda install -c conda-forge poppler\n방법 2: https://github.com/oschwartz10612/poppler-windows\n        에서 다운로드 후 PATH에 추가\n\n미리보기 없이도 PDF 병합/분리/회전 기능은 정상 작동합니다.\n2025.6.20,  Make by. Chris"""
         
         messagebox.showinfo("미리보기 설정 안내", help_msg)
             
@@ -470,7 +630,9 @@ class PDFManager:
             
         except Exception as e:
             messagebox.showerror("오류", f"PDF 병합 중 오류가 발생했습니다:\n{str(e)}")
-            
+
+    # (삭제됨) 병합 리스트 DnD 함수들 — 위/아래 버튼으로 정렬
+
     def split_pdf(self):
         if not self.split_file_var.get():
             messagebox.showwarning("경고", "분리할 PDF 파일을 선택해주세요.")
@@ -577,6 +739,153 @@ class PDFManager:
                 
         except Exception as e:
             messagebox.showerror("오류", f"PDF 회전 중 오류가 발생했습니다:\n{str(e)}")
+
+    def select_p2i_file(self):
+        file = filedialog.askopenfilename(
+            title="이미지로 변환할 PDF 파일 선택",
+            filetypes=[("PDF files", "*.pdf")]
+        )
+        if file:
+            self.p2i_file_var.set(file)
+            self.load_preview(file)
+
+    def select_p2i_folder(self):
+        folder = filedialog.askdirectory(title="이미지를 저장할 폴더 선택")
+        if folder:
+            self.p2i_folder_var.set(folder)
+
+    def convert_pdf_to_images(self):
+        pdf_path = self.p2i_file_var.get()
+        output_folder = self.p2i_folder_var.get()
+
+        if not pdf_path or not output_folder:
+            messagebox.showwarning("경고", "PDF 파일과 저장할 폴더를 모두 선택해주세요.")
+            return
+
+        try:
+            self.root.config(cursor="wait")
+            self.root.update()
+            
+            poppler_dir = Path(__file__).parent / "poppler" / "Library" / "bin"
+            poppler_path = str(poppler_dir) if poppler_dir.exists() else None
+            
+            if poppler_path:
+                images = pdf2image.convert_from_path(pdf_path, poppler_path=poppler_path)
+            else:
+                images = pdf2image.convert_from_path(pdf_path)
+
+            base_name = Path(pdf_path).stem
+            for i, image in enumerate(images):
+                image_path = os.path.join(output_folder, f"{base_name}_page_{i + 1}.png")
+                image.save(image_path, "PNG")
+
+            messagebox.showinfo("완료", f"{len(images)}개의 이미지가 성공적으로 변환되었습니다.\n저장 위치: {output_folder}")
+
+        except Exception as e:
+            messagebox.showerror("오류", f"PDF를 이미지로 변환하는 중 오류가 발생했습니다:\n{str(e)}")
+        finally:
+            self.root.config(cursor="")
+
+    def add_images_to_convert(self):
+        files = filedialog.askopenfilenames(
+            title="PDF로 변환할 이미지 파일 선택",
+            filetypes=[("Image files", "*.jpg *.jpeg *.png *.bmp *.gif")]
+        )
+        for file in files:
+            if file not in self.image_files_for_pdf:
+                self.image_files_for_pdf.append(file)
+                self.i2p_listbox.insert(tk.END, os.path.basename(file))
+
+    def remove_images_from_convert(self):
+        selected_indices = self.i2p_listbox.curselection()
+        for i in reversed(selected_indices):
+            self.i2p_listbox.delete(i)
+            del self.image_files_for_pdf[i]
+
+    # 이미지 리스트: 위로/아래로 이동 (다중 선택 지원)
+    def move_images_up(self):
+        sel = list(self.i2p_listbox.curselection())
+        if not sel:
+            return
+        sel_set = set(sel)
+        new_sel = []
+        for i in sel:
+            if i > 0 and (i - 1) not in sel_set:
+                # swap in underlying list
+                self.image_files_for_pdf[i - 1], self.image_files_for_pdf[i] = (
+                    self.image_files_for_pdf[i], self.image_files_for_pdf[i - 1]
+                )
+                new_sel.append(i - 1)
+            else:
+                new_sel.append(i)
+        # refresh listbox
+        self.i2p_listbox.delete(0, tk.END)
+        for p in self.image_files_for_pdf:
+            self.i2p_listbox.insert(tk.END, os.path.basename(p))
+        # reselect
+        self.i2p_listbox.selection_clear(0, tk.END)
+        for i in new_sel:
+            self.i2p_listbox.selection_set(i)
+
+    def move_images_down(self):
+        sel = list(self.i2p_listbox.curselection())
+        if not sel:
+            return
+        sel_set = set(sel)
+        new_sel = []
+        size = self.i2p_listbox.size()
+        # iterate reversed for safe swap down
+        for i in reversed(sel):
+            if i < size - 1 and (i + 1) not in sel_set:
+                self.image_files_for_pdf[i + 1], self.image_files_for_pdf[i] = (
+                    self.image_files_for_pdf[i], self.image_files_for_pdf[i + 1]
+                )
+                new_sel.append(i + 1)
+            else:
+                new_sel.append(i)
+        # refresh listbox
+        self.i2p_listbox.delete(0, tk.END)
+        for p in self.image_files_for_pdf:
+            self.i2p_listbox.insert(tk.END, os.path.basename(p))
+        # reselect
+        self.i2p_listbox.selection_clear(0, tk.END)
+        for i in new_sel:
+            self.i2p_listbox.selection_set(i)
+
+    def convert_images_to_pdf(self):
+        if not self.image_files_for_pdf:
+            messagebox.showwarning("경고", "PDF로 변환할 이미지를 추가해주세요.")
+            return
+
+        output_file = filedialog.asksaveasfilename(
+            title="변환된 PDF 저장",
+            defaultextension=".pdf",
+            filetypes=[("PDF files", "*.pdf")]
+        )
+
+        if not output_file:
+            return
+
+        try:
+            self.root.config(cursor="wait")
+            self.root.update()
+
+            pil_images = []
+            for file_path in self.image_files_for_pdf:
+                img = Image.open(file_path)
+                if img.mode == 'RGBA':
+                    img = img.convert('RGB')
+                pil_images.append(img)
+            
+            if pil_images:
+                pil_images[0].save(output_file, save_all=True, append_images=pil_images[1:])
+            
+            messagebox.showinfo("완료", f"이미지 파일들이 PDF로 성공적으로 변환되었습니다.\n저장 위치: {output_file}")
+
+        except Exception as e:
+            messagebox.showerror("오류", f"이미지를 PDF로 변환하는 중 오류가 발생했습니다:\n{str(e)}")
+        finally:
+            self.root.config(cursor="")
             
     def parse_page_ranges(self, ranges_str, total_pages):
         """페이지 범위 문자열을 파싱하여 페이지 번호 리스트 반환"""
